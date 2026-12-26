@@ -217,18 +217,48 @@ fn a_host_can_draft_a_summary_aside_and_put_it_in_place() {
 }
 
 #[test]
-fn a_busy_agent_takes_no_aside_and_no_summary() {
+fn an_aside_leaves_a_busy_agent_alone_and_can_be_added_once_it_is_idle() {
     let temp = tempfile::tempdir().unwrap();
-    let model = Model::start(vec![Reply::Delayed(Duration::from_secs(30), vec![completed()])]);
+    let model = Model::start(vec![
+        calls("c1", "bash", json!({"command": "while [ ! -e go ]; do sleep 0.05; done"})),
+        says("On the side."),
+        says("Done."),
+        says("Yes."),
+    ]);
     let h = harness(&temp.path().join("state"), &model);
     let agent = h.create_agent(spec(temp.path())).unwrap();
-    h.send(&agent, "user", "go").unwrap();
-    settle(&h, &agent, AgentState::Running);
-    assert!(block_on(h.aside(&agent, &[], &|_| {})).unwrap_err().to_string().contains("busy"));
-    assert!(h.compact(&agent, "too soon").unwrap_err().to_string().contains("busy"));
-    h.interrupt(&agent);
+    assert!(!h.is_busy(&agent));
+    h.send(&agent, "user", "wait").unwrap();
+    assert!(h.is_busy(&agent));
+    let called = || items(&h, &agent).iter().any(|item| matches!(item, Item::ToolCall { .. }));
+    while !called() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let ask = Item::Input { from: "user".into(), text: "what are you doing?".into(), images: Vec::new() };
+    let answer = block_on(h.aside(&agent, std::slice::from_ref(&ask), &|_| {})).unwrap();
+    let asked = model.requests().pop().unwrap()["input"].as_array().unwrap().clone();
+    assert_eq!(asked.len(), 4, "{asked:#?}");
+    assert_eq!(asked[2]["output"], "This tool call is still running.");
+    assert_eq!(items(&h, &agent).len(), 2, "the aside left something in the conversation");
+    let aside: Vec<Item> = [vec![ask], answer.items].concat();
+    for refused in [h.extend(&agent, aside.clone()), h.compact(&agent, "too soon")] {
+        assert!(refused.unwrap_err().to_string().contains("busy"));
+    }
+
+    std::fs::write(temp.path().join("go"), "").unwrap();
     settle(&h, &agent, AgentState::Idle);
-    assert!(!items(&h, &agent).iter().any(|item| matches!(item, Item::Compaction { .. })));
+    // What the agent itself was last given is how full its context is.
+    assert_eq!(h.agent(&agent).unwrap().context_tokens, 10);
+    let mut observations = h.subscribe();
+    h.extend(&agent, aside.clone()).unwrap();
+    let kept = items(&h, &agent);
+    assert_eq!(kept[4..], aside);
+    assert!(matches!(observations.try_recv(), Ok(Observation::Item { entry, .. }) if entry.seq == 4));
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(model.requests().len(), 3, "adding it started a turn");
+    h.send(&agent, "user", "sure?").unwrap();
+    settle(&h, &agent, AgentState::Idle);
+    assert_eq!(model.requests().last().unwrap()["input"].as_array().unwrap().len(), 7);
 }
 
 #[test]
@@ -400,7 +430,11 @@ fn removing_agents_while_others_read_and_mail_them_always_completes() {
         let agent = h.create_agent(spec(temp.path())).unwrap();
         h.send(&agent, "user", "sleep").unwrap();
         settle(&h, &agent, AgentState::Running);
-        let asked = model.requests().len();
+        // Its own turn has asked by now, so any request after this is from another.
+        let asked = round + 1;
+        while model.requests().len() < asked {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let busy: Vec<_> = (0..2)
             .map(|n| {

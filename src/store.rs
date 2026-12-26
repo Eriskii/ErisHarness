@@ -150,11 +150,12 @@ impl Store {
         self.execute("UPDATE agents SET spec = ?2 WHERE id = ?1", params![id, serde_json::to_string(spec)?])
     }
 
-    /// Adds a request's usage to the totals and records how full the context now is.
-    pub fn add_usage(&self, id: &str, usage: Usage, context: u64) -> Result<()> {
+    /// Adds a request's usage to the totals and records how full the context now is, if the
+    /// request says.
+    pub fn add_usage(&self, id: &str, usage: Usage, context: Option<u64>) -> Result<()> {
         self.execute(
             "UPDATE agents SET input_tokens = input_tokens + ?2, cached_tokens = cached_tokens + ?3,
-             output_tokens = output_tokens + ?4, reasoning_tokens = reasoning_tokens + ?5, context_tokens = ?6,
+             output_tokens = output_tokens + ?4, reasoning_tokens = reasoning_tokens + ?5, context_tokens = COALESCE(?6, context_tokens),
              cache_write_tokens = cache_write_tokens + ?7
              WHERE id = ?1",
             params![
@@ -163,7 +164,7 @@ impl Store {
                 usage.cached_input as i64,
                 usage.output as i64,
                 usage.reasoning as i64,
-                context as i64,
+                context.map(|context| context as i64),
                 usage.cache_write as i64
             ],
         )

@@ -84,9 +84,13 @@ results get an interruption result, and mail already in the transcript is not de
 asks the model to summarize the conversation. The request offers the usual tools, so the
 conversation is read from the prompt cache. From then on the model sees the summary and what
 follows it; the transcript keeps everything. A reply without a summary leaves the context
-whole. A host can do the same by hand: `aside` makes one model call beside an idle agent's
+whole. A host can do the same by hand: `aside` makes one model call beside an agent's
 conversation, such as with `COMPACT`, which asks for that summary, and `compact` puts a summary in
 the conversation's place.
+
+**Asides.** `aside` also works while the agent does, for asking it something without disturbing it:
+the call sees the conversation so far and leaves nothing in it. `extend` adds what was said to the
+conversation after all, once the agent is idle.
 
 **Observers** `subscribe` to live events: state changes, finished items, streamed text and tool
 arguments, each model call's token usage, calls held by rate limits, mail as it is sent, and

@@ -212,6 +212,7 @@ enum Ended {
 }
 
 const INTERRUPTED_CALL: &str = "Tool call was interrupted before it finished.";
+const RUNNING_CALL: &str = "This tool call is still running.";
 const SKIPPED_CALL: &str = "Tool call skipped: the turn was interrupted.";
 const SKIPPED_FOR_MAIL: &str =
     "Tool call not run: a new message arrived first. Read it, then call again if this is still needed.";
@@ -222,9 +223,9 @@ file paths, decisions and their reasons, open questions, and what remains to do.
 continue without the conversation. Reply with the summary only.";
 
 /// What the model sees: everything from the latest compaction on.
-fn visible(transcript: &Transcript) -> &[Entry] {
-    let start = transcript.entries.iter().rposition(|e| matches!(e.item, Item::Compaction { .. })).unwrap_or(0);
-    &transcript.entries[start..]
+fn visible(entries: &[Entry]) -> &[Entry] {
+    let start = entries.iter().rposition(|e| matches!(e.item, Item::Compaction { .. })).unwrap_or(0);
+    &entries[start..]
 }
 
 impl Harness {
@@ -393,27 +394,49 @@ impl Harness {
         }
     }
 
-    /// One model call off to the side of an idle agent's conversation. It is given what the
-    /// agent's next call would be, so it reads the conversation from the prompt cache, and then
-    /// `items`. Nothing of it is kept but its usage: the caller runs the tools it calls, and
-    /// passes everything said so far with the next call. Dropping it cancels it.
+    /// Whether the agent has a turn under way, or about to begin.
+    pub fn is_busy(&self, agent: &str) -> bool {
+        self.running.lock().unwrap().contains_key(agent)
+    }
+
+    /// One model call off to the side of the agent's conversation, which goes on undisturbed if
+    /// the agent is at work. It is given the conversation so far just as the agent's own calls
+    /// are, so it reads it from the prompt cache, and then `items`. Nothing of it is kept but its
+    /// usage: the caller runs the tools it calls, and passes everything said so far with the next
+    /// call. Dropping it cancels it.
     pub async fn aside(
         &self,
         agent: &str,
         items: &[Item],
         progress: &(dyn Fn(Progress) + Send + Sync),
     ) -> Result<Completion> {
-        anyhow::ensure!(!self.running.lock().unwrap().contains_key(agent), "agent {agent} is busy");
         let record = self.agent(agent)?;
         let setup = self.setup(agent, &record.spec)?;
-        let transcript = self.store.transcript(agent)?;
-        let mut given: Vec<Item> = visible(&transcript).iter().map(|entry| entry.item.clone()).collect();
-        given.extend(dangling_calls(&transcript).into_iter().map(interrupted));
+        // Before the transcript, so a turn that ends in between has left its results in it.
+        let unanswered = if self.is_busy(agent) { RUNNING_CALL } else { INTERRUPTED_CALL };
+        // Only read: a turn may be writing it.
+        let entries = self.store.entries(agent)?;
+        let mut given: Vec<Item> = visible(&entries).iter().map(|entry| entry.item.clone()).collect();
+        given.extend(dangling_calls(&entries).into_iter().map(|call_id| no_result(call_id, unanswered)));
         given.extend_from_slice(items);
         let completion = setup.provider.complete(setup.request(agent, &record.spec, &given), progress).await?;
-        // The agent may have gone on meanwhile, so its context is as full as it is now.
-        self.store.add_usage(agent, completion.usage, self.agent(agent)?.context_tokens)?;
+        self.store.add_usage(agent, completion.usage, None)?;
         Ok(completion)
+    }
+
+    /// Adds `items` to an idle agent's conversation as if they had come up in it, such as an aside
+    /// worth keeping. It starts no turn.
+    pub fn extend(&self, agent: &str, items: Vec<Item>) -> Result<()> {
+        // A turn starts under this lock, so none is writing the transcript too.
+        let running = self.running.lock().unwrap();
+        anyhow::ensure!(!running.contains_key(agent), "agent {agent} is busy");
+        self.agent(agent)?;
+        let mut transcript = self.store.transcript(agent)?;
+        self.close_dangling_calls(agent, &mut transcript)?;
+        for item in items {
+            self.append(agent, &mut transcript, item, None)?;
+        }
+        Ok(())
     }
 
     /// Puts `summary` in place of an idle agent's context, as a compaction does when the context
@@ -425,7 +448,7 @@ impl Harness {
         self.agent(agent)?;
         let mut transcript = self.store.transcript(agent)?;
         self.append(agent, &mut transcript, Item::Compaction { summary: summary.to_owned() }, None)?;
-        self.store.add_usage(agent, Usage::default(), 0)
+        self.store.add_usage(agent, Usage::default(), Some(0))
     }
 
     /// Returns once the agent is in `state`. Idle and failed count only once its turn task has
@@ -598,7 +621,7 @@ impl Harness {
                 announced = true;
             }
             let compacting = spec.context_window.is_some_and(|window| context_tokens * 10 > window * 8);
-            let mut items: Vec<Item> = visible(&transcript).iter().map(|e| e.item.clone()).collect();
+            let mut items: Vec<Item> = visible(&transcript.entries).iter().map(|e| e.item.clone()).collect();
             if compacting {
                 items.push(Item::Input { from: "user".into(), text: COMPACT.into(), images: Vec::new() });
             }
@@ -609,7 +632,7 @@ impl Harness {
             drop(items);
             // After a compaction attempt the next call proceeds and measures the context anew.
             context_tokens = if compacting { 0 } else { completion.usage.input };
-            self.store.add_usage(agent, completion.usage, context_tokens)?;
+            self.store.add_usage(agent, completion.usage, Some(context_tokens))?;
             self.observe(Observation::Usage { agent: agent.to_owned(), usage: completion.usage });
             if compacting {
                 let summary: Vec<&str> = (completion.items.iter())
@@ -687,8 +710,8 @@ impl Harness {
     /// A harness that stopped mid-tool leaves calls without results; the model needs one
     /// for every call.
     fn close_dangling_calls(&self, agent: &str, transcript: &mut Transcript) -> Result<()> {
-        for call_id in dangling_calls(transcript) {
-            self.append(agent, transcript, interrupted(call_id), None)?;
+        for call_id in dangling_calls(&transcript.entries) {
+            self.append(agent, transcript, no_result(call_id, INTERRUPTED_CALL), None)?;
         }
         Ok(())
     }
@@ -728,11 +751,11 @@ impl Setup {
 }
 
 /// The calls that have no result.
-fn dangling_calls(transcript: &Transcript) -> Vec<String> {
-    let answered: HashSet<&str> = (transcript.items())
+fn dangling_calls(entries: &[Entry]) -> Vec<String> {
+    let answered: HashSet<&str> = (entries.iter().map(|entry| &entry.item))
         .filter_map(|i| if let Item::ToolResult { call_id, .. } = i { Some(call_id.as_str()) } else { None })
         .collect();
-    (transcript.items())
+    (entries.iter().map(|entry| &entry.item))
         .filter_map(|i| match i {
             Item::ToolCall { call_id, .. } if !answered.contains(call_id.as_str()) => Some(call_id.clone()),
             _ => None,
@@ -740,8 +763,8 @@ fn dangling_calls(transcript: &Transcript) -> Vec<String> {
         .collect()
 }
 
-fn interrupted(call_id: String) -> Item {
-    Item::ToolResult { call_id, output: ToolOutput::error(INTERRUPTED_CALL) }
+fn no_result(call_id: String, why: &str) -> Item {
+    Item::ToolResult { call_id, output: ToolOutput::error(why) }
 }
 
 async fn call_tool(tools: &[Arc<dyn Tool>], context: &ToolContext, name: &str, arguments: &str) -> ToolOutput {

@@ -5,7 +5,7 @@ mod common;
 use common::model::{Model, Reply, calls, completed, says};
 use common::{block_on, direct, harness, items, settle};
 use erisharness::agent::{AgentSpec, AgentState, Item, Observation, Usage};
-use erisharness::provider::{Authorization, Credentials, ProviderEvent};
+use erisharness::provider::{Authorization, Credentials, Progress, ProviderEvent};
 use erisharness::{Harness, tools};
 use futures_util::future::BoxFuture;
 use serde_json::json;
@@ -156,6 +156,79 @@ fn a_compaction_without_a_summary_leaves_the_context_whole() {
         ] if text == "carried on"),
         "{items:#?}"
     );
+}
+
+#[test]
+fn a_host_can_draft_a_summary_aside_and_put_it_in_place() {
+    let temp = tempfile::tempdir().unwrap();
+    let model = Model::start(vec![
+        calls("c1", "bash", json!({"command": "true"})),
+        says("Done."),
+        says("A draft."),
+        calls("d1", "bash", json!({"command": "touch made"})),
+        says("Carried on."),
+    ]);
+    let h = harness(&temp.path().join("state"), &model);
+    let agent = h.create_agent(spec(temp.path())).unwrap();
+    h.send(&agent, "user", "go").unwrap();
+    settle(&h, &agent, AgentState::Idle);
+    let before = items(&h, &agent);
+
+    // What the agent would be sent next, and then what is asked aside.
+    let ask = |text: &str| Item::Input { from: "user".into(), text: text.into(), images: Vec::new() };
+    let mut said = vec![ask(erisharness::COMPACT)];
+    let streamed = std::sync::Mutex::new(String::new());
+    let progress = |progress: Progress| {
+        if let Progress::Text(text) = progress {
+            streamed.lock().unwrap().push_str(text);
+        }
+    };
+    let draft = block_on(h.aside(&agent, &said, &progress)).unwrap();
+    assert!(matches!(&draft.items[..], [Item::Assistant { text }] if text == "A draft."), "{:?}", draft.items);
+    assert_eq!(*streamed.lock().unwrap(), "A draft.");
+    said.extend(draft.items);
+    said.push(ask("shorter"));
+    let called = block_on(h.aside(&agent, &said, &|_| {})).unwrap();
+    assert!(matches!(&called.items[..], [Item::ToolCall { .. }]), "{:?}", called.items);
+    let requests = model.requests();
+    let [main, first, second] = &requests[1..] else { panic!("{} requests", requests.len()) };
+    for key in ["tools", "instructions", "model", "prompt_cache_key"] {
+        assert_eq!(first[key], main[key], "{key}");
+    }
+    let input = |request: &serde_json::Value| request["input"].as_array().unwrap().clone();
+    assert!(input(first).starts_with(&input(main)));
+    assert!(input(second).starts_with(&input(first)));
+
+    // The agent kept nothing of it, and its call was not run.
+    assert_eq!(format!("{:?}", items(&h, &agent)), format!("{before:?}"));
+    assert!(!temp.path().join("made").exists());
+    let record = h.agent(&agent).unwrap();
+    assert_eq!((record.state, record.usage.input, record.context_tokens), (AgentState::Idle, 40, 10));
+
+    h.compact(&agent, "Edited by hand.").unwrap();
+    assert_eq!(h.agent(&agent).unwrap().context_tokens, 0);
+    assert_eq!(model.requests().len(), 4, "putting it in place asks the model nothing");
+    h.send(&agent, "user", "go on").unwrap();
+    settle(&h, &agent, AgentState::Idle);
+    let last = input(model.requests().last().unwrap());
+    assert_eq!(last.len(), 2, "{last:#?}");
+    assert!(last[0]["content"][0]["text"].as_str().unwrap().contains("Summary:\n\nEdited by hand."), "{last:#?}");
+    assert_eq!(last[1]["content"][0]["text"], "go on");
+}
+
+#[test]
+fn a_busy_agent_takes_no_aside_and_no_summary() {
+    let temp = tempfile::tempdir().unwrap();
+    let model = Model::start(vec![Reply::Delayed(Duration::from_secs(30), vec![completed()])]);
+    let h = harness(&temp.path().join("state"), &model);
+    let agent = h.create_agent(spec(temp.path())).unwrap();
+    h.send(&agent, "user", "go").unwrap();
+    settle(&h, &agent, AgentState::Running);
+    assert!(block_on(h.aside(&agent, &[], &|_| {})).unwrap_err().to_string().contains("busy"));
+    assert!(h.compact(&agent, "too soon").unwrap_err().to_string().contains("busy"));
+    h.interrupt(&agent);
+    settle(&h, &agent, AgentState::Idle);
+    assert!(!items(&h, &agent).iter().any(|item| matches!(item, Item::Compaction { .. })));
 }
 
 #[test]

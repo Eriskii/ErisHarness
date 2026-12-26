@@ -2,7 +2,7 @@
 //! Mail wakes it: a task loads the transcript, runs model calls and tools until nothing awaits
 //! an answer, then drops everything and exits.
 
-use crate::agent::{AgentRecord, AgentSpec, AgentState, Entry, Image, Item, Observation};
+use crate::agent::{AgentRecord, AgentSpec, AgentState, Entry, Image, Item, Observation, Usage};
 use crate::machine::{Direct, Machine, MachineSpec};
 use crate::provider::{Completion, Progress, Provider, Request, ToolSpec};
 use crate::store::{Store, Transcript};
@@ -215,7 +215,8 @@ const INTERRUPTED_CALL: &str = "Tool call was interrupted before it finished.";
 const SKIPPED_CALL: &str = "Tool call skipped: the turn was interrupted.";
 const SKIPPED_FOR_MAIL: &str =
     "Tool call not run: a new message arrived first. Read it, then call again if this is still needed.";
-const COMPACT: &str = "Your context is nearly full, so this conversation will be replaced by a summary you write now. \
+/// What asks an agent for the summary a compaction puts in place of its conversation.
+pub const COMPACT: &str = "This conversation is about to be replaced by a summary you write now. \
 Write that summary for yourself: the task and who gave it, what has been done, the current state, key facts, \
 file paths, decisions and their reasons, open questions, and what remains to do. Include everything needed to \
 continue without the conversation. Reply with the summary only.";
@@ -392,6 +393,41 @@ impl Harness {
         }
     }
 
+    /// One model call off to the side of an idle agent's conversation. It is given what the
+    /// agent's next call would be, so it reads the conversation from the prompt cache, and then
+    /// `items`. Nothing of it is kept but its usage: the caller runs the tools it calls, and
+    /// passes everything said so far with the next call. Dropping it cancels it.
+    pub async fn aside(
+        &self,
+        agent: &str,
+        items: &[Item],
+        progress: &(dyn Fn(Progress) + Send + Sync),
+    ) -> Result<Completion> {
+        anyhow::ensure!(!self.running.lock().unwrap().contains_key(agent), "agent {agent} is busy");
+        let record = self.agent(agent)?;
+        let setup = self.setup(agent, &record.spec)?;
+        let transcript = self.store.transcript(agent)?;
+        let mut given: Vec<Item> = visible(&transcript).iter().map(|entry| entry.item.clone()).collect();
+        given.extend(dangling_calls(&transcript).into_iter().map(interrupted));
+        given.extend_from_slice(items);
+        let completion = setup.provider.complete(setup.request(agent, &record.spec, &given), progress).await?;
+        // The agent may have gone on meanwhile, so its context is as full as it is now.
+        self.store.add_usage(agent, completion.usage, self.agent(agent)?.context_tokens)?;
+        Ok(completion)
+    }
+
+    /// Puts `summary` in place of an idle agent's context, as a compaction does when the context
+    /// is full. The transcript keeps everything.
+    pub fn compact(&self, agent: &str, summary: &str) -> Result<()> {
+        // A turn starts under this lock, so none begins on the context being replaced.
+        let running = self.running.lock().unwrap();
+        anyhow::ensure!(!running.contains_key(agent), "agent {agent} is busy");
+        self.agent(agent)?;
+        let mut transcript = self.store.transcript(agent)?;
+        self.append(agent, &mut transcript, Item::Compaction { summary: summary.to_owned() }, None)?;
+        self.store.add_usage(agent, Usage::default(), 0)
+    }
+
     /// Returns once the agent is in `state`. Idle and failed count only once its turn task has
     /// ended, so mail sent just before this call is not mistaken for already handled.
     pub async fn wait_for(&self, agent: &str, state: AgentState) {
@@ -521,14 +557,7 @@ impl Harness {
     async fn turn(&self, agent: &str, cancel: &CancellationToken) -> Result<Ended> {
         let record = self.agent(agent)?;
         let spec = &record.spec;
-        let provider =
-            self.providers.get(&spec.provider).with_context(|| format!("unknown provider {}", spec.provider))?;
-        let tools: Vec<Arc<dyn Tool>> = spec.tools.iter().filter_map(|name| self.tools.get(name).cloned()).collect();
-        let tool_specs: Vec<ToolSpec> = tools
-            .iter()
-            .map(|t| ToolSpec { name: t.name().to_owned(), description: t.description(), parameters: t.parameters() })
-            .collect();
-        let system = system_prompt(&spec.system_prompt, agent, &tools);
+        let setup = self.setup(agent, spec)?;
         let mut transcript = self.store.transcript(agent)?;
         self.close_dangling_calls(agent, &mut transcript)?;
         let machine: Arc<dyn Machine> = match &spec.machine {
@@ -573,16 +602,8 @@ impl Harness {
             if compacting {
                 items.push(Item::Input { from: "user".into(), text: COMPACT.into(), images: Vec::new() });
             }
-            let request = Request {
-                model: &spec.model,
-                reasoning_effort: spec.reasoning_effort.as_deref(),
-                cache_key: agent,
-                system: &system,
-                tools: &tool_specs,
-                hosted: &[],
-                items: &items,
-            };
-            let Some(completion) = self.call_model(agent, &**provider, request, !compacting, cancel).await? else {
+            let request = setup.request(agent, spec, &items);
+            let Some(completion) = self.call_model(agent, &*setup.provider, request, !compacting, cancel).await? else {
                 continue;
             };
             drop(items);
@@ -620,7 +641,7 @@ impl Harness {
                 } else if mail_arrived {
                     ToolOutput::error(SKIPPED_FOR_MAIL)
                 } else {
-                    let output = call_tool(&tools, &context(&call_id), &name, &arguments).await;
+                    let output = call_tool(&setup.tools, &context(&call_id), &name, &arguments).await;
                     mail_arrived = self.store.pending(agent).is_ok_and(|p| !p.is_empty());
                     output
                 };
@@ -666,21 +687,61 @@ impl Harness {
     /// A harness that stopped mid-tool leaves calls without results; the model needs one
     /// for every call.
     fn close_dangling_calls(&self, agent: &str, transcript: &mut Transcript) -> Result<()> {
-        let answered: HashSet<&str> = (transcript.items())
-            .filter_map(|i| if let Item::ToolResult { call_id, .. } = i { Some(call_id.as_str()) } else { None })
-            .collect();
-        let dangling: Vec<String> = (transcript.items())
-            .filter_map(|i| match i {
-                Item::ToolCall { call_id, .. } if !answered.contains(call_id.as_str()) => Some(call_id.clone()),
-                _ => None,
-            })
-            .collect();
-        for call_id in dangling {
-            let output = ToolOutput::error(INTERRUPTED_CALL);
-            self.append(agent, transcript, Item::ToolResult { call_id, output }, None)?;
+        for call_id in dangling_calls(transcript) {
+            self.append(agent, transcript, interrupted(call_id), None)?;
         }
         Ok(())
     }
+
+    /// What every model call of an agent is made with.
+    fn setup(&self, agent: &str, spec: &AgentSpec) -> Result<Setup> {
+        let provider = self.providers.get(&spec.provider);
+        let provider = provider.with_context(|| format!("unknown provider {}", spec.provider))?.clone();
+        let tools: Vec<Arc<dyn Tool>> = spec.tools.iter().filter_map(|name| self.tools.get(name).cloned()).collect();
+        let tool_specs = (tools.iter())
+            .map(|t| ToolSpec { name: t.name().to_owned(), description: t.description(), parameters: t.parameters() })
+            .collect();
+        let system = system_prompt(&spec.system_prompt, agent, &tools);
+        Ok(Setup { provider, tools, tool_specs, system })
+    }
+}
+
+struct Setup {
+    provider: Arc<dyn Provider>,
+    tools: Vec<Arc<dyn Tool>>,
+    tool_specs: Vec<ToolSpec>,
+    system: String,
+}
+
+impl Setup {
+    fn request<'a>(&'a self, agent: &'a str, spec: &'a AgentSpec, items: &'a [Item]) -> Request<'a> {
+        Request {
+            model: &spec.model,
+            reasoning_effort: spec.reasoning_effort.as_deref(),
+            cache_key: agent,
+            system: &self.system,
+            tools: &self.tool_specs,
+            hosted: &[],
+            items,
+        }
+    }
+}
+
+/// The calls that have no result.
+fn dangling_calls(transcript: &Transcript) -> Vec<String> {
+    let answered: HashSet<&str> = (transcript.items())
+        .filter_map(|i| if let Item::ToolResult { call_id, .. } = i { Some(call_id.as_str()) } else { None })
+        .collect();
+    (transcript.items())
+        .filter_map(|i| match i {
+            Item::ToolCall { call_id, .. } if !answered.contains(call_id.as_str()) => Some(call_id.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn interrupted(call_id: String) -> Item {
+    Item::ToolResult { call_id, output: ToolOutput::error(INTERRUPTED_CALL) }
 }
 
 async fn call_tool(tools: &[Arc<dyn Tool>], context: &ToolContext, name: &str, arguments: &str) -> ToolOutput {

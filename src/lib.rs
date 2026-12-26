@@ -7,4 +7,4 @@ pub mod provider;
 mod store;
 pub mod tools;
 
-pub use harness::{Harness, HarnessBuilder, Recipient};
+pub use harness::{COMPACT, Harness, HarnessBuilder, Recipient};

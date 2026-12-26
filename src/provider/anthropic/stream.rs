@@ -145,10 +145,13 @@ impl<'a> Stream<'a> {
                         Some("tool_use") => {
                             let id = v["id"].as_str().context("tool_use is missing id")?;
                             let name = v["name"].as_str().context("tool_use is missing name")?;
+                            // A call without arguments streams an empty string: its input is the one it
+                            // started with.
+                            let streamed = block.json.clone().filter(|json| !json.is_empty());
                             items.push(Item::ToolCall {
                                 call_id: id.into(),
                                 name: if self.oauth { super::fingerprint::decode_tool(name) } else { name }.into(),
-                                arguments: block.json.clone().unwrap_or_else(|| v["input"].to_string()),
+                                arguments: streamed.unwrap_or_else(|| v["input"].to_string()),
                             });
                         }
                         other => bail!("unsupported Anthropic content block: {other:?}"),

@@ -282,6 +282,52 @@ async fn signed_thinking_and_tools_round_trip_through_the_harness() {
 }
 
 #[tokio::test]
+async fn a_call_without_arguments_runs() {
+    use erisharness::tools::{Tool, ToolContext, ToolOutput};
+    use futures_util::future::BoxFuture;
+
+    struct Bare(Arc<Mutex<Vec<Value>>>);
+    impl Tool for Bare {
+        fn name(&self) -> &str {
+            "bare"
+        }
+        fn description(&self) -> String {
+            "Takes nothing".into()
+        }
+        fn parameters(&self) -> Value {
+            json!({"type":"object"})
+        }
+        fn call<'a>(&'a self, _: &'a ToolContext, args: Value) -> BoxFuture<'a, ToolOutput> {
+            self.0.lock().unwrap().push(args);
+            Box::pin(async { ToolOutput::text("done") })
+        }
+    }
+    // Claude streams its arguments as one empty piece.
+    let server = Server::new(vec![
+        streamed_events(
+            vec![json!({"type":"tool_use","id":"call_1","name":"_bare","input":{}})],
+            "tool_use",
+            &[(0, "")],
+        ),
+        says(),
+    ])
+    .await;
+    let given = Arc::new(Mutex::new(Vec::new()));
+    let dir = tempfile::tempdir().unwrap();
+    let harness = Harness::builder(dir.path().join("state"))
+        .provider("claude", Arc::new(Anthropic::new(server.config(true)).unwrap()))
+        .tools(vec![Arc::new(Bare(given.clone())) as Arc<dyn Tool>])
+        .open()
+        .await
+        .unwrap();
+    let id = harness.create_agent(agent(dir.path(), &["bare"])).unwrap();
+    let agent = turn(&harness, &id, "Go").await;
+    assert_eq!(agent.state, AgentState::Idle, "{:?}", agent.error);
+    assert_eq!(*given.lock().unwrap(), [json!({})]);
+    harness.shutdown().await;
+}
+
+#[tokio::test]
 async fn malformed_tool_arguments_are_returned_to_the_model_and_can_be_corrected() {
     use erisharness::tools::{Tool, ToolContext, ToolOutput};
     use futures_util::future::BoxFuture;
@@ -304,7 +350,7 @@ async fn malformed_tool_arguments_are_returned_to_the_model_and_can_be_corrected
         }
     }
     // Finished but malformed streams, including valid JSON of the wrong type.
-    for raw in [r#"{"path":"fixture","line":}"#, r#"{"path":"fixture""#, r#"{"path":"C:\q"}"#, "[]", "null", "", "   "] {
+    for raw in [r#"{"path":"fixture","line":}"#, r#"{"path":"fixture""#, r#"{"path":"C:\q"}"#, "[]", "null", "   "] {
         let (first, second) = raw.split_at(raw.len() / 2);
         let server = Server::new(vec![
             streamed_events(

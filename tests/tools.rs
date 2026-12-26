@@ -88,8 +88,13 @@ impl Agent {
                 Arc::new(Direct::outside(DirectSpec { cwd: home, env: Some(env) }, f.host.clone()))
             }
         };
-        let context =
-            ToolContext { agent: name.into(), machine, cancel: CancellationToken::new(), mailbox: Arc::new(NoMail) };
+        let context = ToolContext {
+            agent: name.into(),
+            call_id: "call".into(),
+            machine,
+            cancel: CancellationToken::new(),
+            mailbox: Arc::new(NoMail),
+        };
         Self { context, tools: builtin() }
     }
 

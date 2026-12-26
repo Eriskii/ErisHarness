@@ -239,9 +239,10 @@ async fn api_key_requests_have_no_oauth_identity() {
 async fn signed_thinking_and_tools_round_trip_through_the_harness() {
     let signed = json!({"type":"thinking","thinking":"Inspect the file.","signature":"opaque-signature"});
     let server = Server::new(vec![
-        events(
-            vec![signed.clone(), json!({"type":"tool_use","id":"call_1","name":"_read","input":{"path":"README.md"}})],
+        streamed_events(
+            vec![signed.clone(), json!({"type":"tool_use","id":"call_1","name":"_read","input":{}})],
             "tool_use",
+            &[(1, "{\"path\":"), (1, "\"README.md\"}")],
         ),
         says(),
     ])
@@ -257,8 +258,17 @@ async fn signed_thinking_and_tools_round_trip_through_the_harness() {
     let id = harness
         .create_agent(AgentSpec { reasoning_effort: Some("high".into()), ..agent(dir.path(), &["read"]) })
         .unwrap();
+    let mut observations = harness.subscribe();
     let agent = turn(&harness, &id, "Read README.md").await;
     assert_eq!(agent.state, AgentState::Idle, "{:?}", agent.error);
+    let mut arguments = Vec::new();
+    while let Ok(observation) = observations.try_recv() {
+        if let Observation::ToolArgumentsDelta { call_id, name, delta, .. } = observation {
+            arguments.push([call_id, name, delta]);
+        }
+    }
+    // Observers read the tool's own name, not the one the subscription's requests give it.
+    assert_eq!(arguments, [["call_1", "read", "{\"path\":"], ["call_1", "read", "\"README.md\"}"]]);
     assert_eq!((agent.usage.cached_input, agent.usage.cache_write), (40, 60));
     {
         let script = server.script.lock().unwrap();
@@ -294,8 +304,7 @@ async fn malformed_tool_arguments_are_returned_to_the_model_and_can_be_corrected
         }
     }
     // Finished but malformed streams, including valid JSON of the wrong type.
-    for raw in [r#"{"path":"fixture","line":}"#, r#"{"path":"fixture""#, r#"{"path":"C:\q"}"#, "[]", "null", "", "   "]
-    {
+    for raw in [r#"{"path":"fixture","line":}"#, r#"{"path":"fixture""#, r#"{"path":"C:\q"}"#, "[]", "null", "", "   "] {
         let (first, second) = raw.split_at(raw.len() / 2);
         let server = Server::new(vec![
             streamed_events(

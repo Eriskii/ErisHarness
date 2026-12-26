@@ -86,6 +86,13 @@ impl Source {
 pub enum Progress<'a> {
     /// Assistant text as it streams.
     Text(&'a str),
+    /// A tool call's arguments as they stream: the next piece of their JSON. The whole call
+    /// comes in the [`Completion`], and only that one is run.
+    ToolArguments {
+        call_id: &'a str,
+        name: &'a str,
+        delta: &'a str,
+    },
     /// The call is waiting, or with `None`, goes on after waiting.
     Held(Option<Hold>),
     Event(ProviderEvent),

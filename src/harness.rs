@@ -474,9 +474,9 @@ impl Harness {
         }
     }
 
-    /// One model call, with its progress forwarded to observers: streamed text when `stream`,
-    /// and holds, which always end with `Held { hold: None }`. `None` when the turn is
-    /// cancelled.
+    /// One model call, with its progress forwarded to observers: streamed text and tool
+    /// arguments when `stream`, and holds, which always end with `Held { hold: None }`. `None`
+    /// when the turn is cancelled.
     async fn call_model(
         &self,
         agent: &str,
@@ -491,7 +491,15 @@ impl Harness {
             Progress::Text(text) if stream => {
                 self.observe(Observation::TextDelta { agent: agent.to_owned(), text: text.to_owned() })
             }
-            Progress::Text(_) => {}
+            Progress::ToolArguments { call_id, name, delta } if stream => {
+                self.observe(Observation::ToolArgumentsDelta {
+                    agent: agent.to_owned(),
+                    call_id: call_id.to_owned(),
+                    name: name.to_owned(),
+                    delta: delta.to_owned(),
+                })
+            }
+            Progress::Text(_) | Progress::ToolArguments { .. } => {}
             Progress::Held(hold) => {
                 held.store(hold.is_some(), Ordering::Relaxed);
                 self.observe(Observation::Held { agent: agent.to_owned(), hold });
@@ -536,8 +544,13 @@ impl Harness {
             #[cfg(not(target_os = "linux"))]
             MachineSpec::Direct(direct) => Arc::new(Direct::new(direct.clone())),
         };
-        let context =
-            ToolContext { agent: agent.to_owned(), machine, mailbox: self.mailbox.clone(), cancel: cancel.clone() };
+        let context = |call_id: &str| ToolContext {
+            agent: agent.to_owned(),
+            call_id: call_id.to_owned(),
+            machine: machine.clone(),
+            mailbox: self.mailbox.clone(),
+            cancel: cancel.clone(),
+        };
         let mut announced = record.state == AgentState::Running;
         let mut context_tokens = record.context_tokens;
         loop {
@@ -607,7 +620,7 @@ impl Harness {
                 } else if mail_arrived {
                     ToolOutput::error(SKIPPED_FOR_MAIL)
                 } else {
-                    let output = call_tool(&tools, &context, &name, &arguments).await;
+                    let output = call_tool(&tools, &context(&call_id), &name, &arguments).await;
                     mail_arrived = self.store.pending(agent).is_ok_and(|p| !p.is_empty());
                     output
                 };

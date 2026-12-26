@@ -8,6 +8,7 @@ use crate::tools::{Content, ToolOutput};
 use anyhow::{Result, anyhow};
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 pub struct ResponsesConfig {
@@ -80,10 +81,22 @@ impl Responses {
         let mut events = Events::new(transport::send(request, progress).await?);
         let mut items = Vec::new();
         let mut sources = Vec::new();
+        // The calls being written, by their place in the output: their ids and tools' names.
+        let mut calls: HashMap<u64, (String, String)> = HashMap::new();
         while let Some(data) = events.next().await {
             let Ok(event) = serde_json::from_str::<Value>(&data.map_err(Failure::retry)?) else { continue };
             match event["type"].as_str().unwrap_or_default() {
                 "response.output_text.delta" => progress(Progress::Text(event["delta"].as_str().unwrap_or_default())),
+                "response.output_item.added" if event["item"]["type"] == "function_call" => {
+                    let text = |key: &str| event["item"][key].as_str().unwrap_or_default().to_owned();
+                    calls.insert(event["output_index"].as_u64().unwrap_or(0), (text("call_id"), text("name")));
+                }
+                "response.function_call_arguments.delta" => {
+                    if let Some((call_id, name)) = calls.get(&event["output_index"].as_u64().unwrap_or(0)) {
+                        let delta = event["delta"].as_str().unwrap_or_default();
+                        progress(Progress::ToolArguments { call_id, name, delta });
+                    }
+                }
                 "response.output_item.done" => {
                     sources_of(&event["item"], &mut sources);
                     items.extend(output_item(&event["item"]));

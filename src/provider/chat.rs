@@ -145,6 +145,7 @@ impl Reply {
             }
             if let Some(value) = call["function"]["arguments"].as_str() {
                 arguments.push_str(value);
+                progress(Progress::ToolArguments { call_id: id, name, delta: value });
             }
         }
         if let Some(reason) = choice["finish_reason"].as_str() {

@@ -168,6 +168,15 @@ pub enum Observation {
         agent: String,
         text: String,
     },
+    /// The next piece of a tool call's arguments, as the model writes their JSON. The call has
+    /// not run, and never does if the model call fails, is retried or is interrupted: a call
+    /// that will run is announced as a finished [`Item::ToolCall`] first.
+    ToolArgumentsDelta {
+        agent: String,
+        call_id: String,
+        name: String,
+        delta: String,
+    },
     /// What one model call used, a compaction's included.
     Usage {
         agent: String,

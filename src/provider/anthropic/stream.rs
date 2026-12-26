@@ -1,6 +1,6 @@
-//! Decodes a streamed Anthropic message. Text streams to observers as it arrives; items are
-//! built only from finished blocks. Tool arguments stay verbatim, so malformed JSON reaches
-//! the harness, which answers it with a tool error.
+//! Decodes a streamed Anthropic message. Text and tool arguments stream to observers as they
+//! arrive; items are built only from finished blocks. Tool arguments stay verbatim, so malformed
+//! JSON reaches the harness, which answers it with a tool error.
 
 use crate::agent::{Item, Usage};
 use crate::provider::{Completion, Progress, Source};
@@ -68,10 +68,16 @@ impl<'a> Stream<'a> {
                         ("signature", delta["signature"].as_str().context("missing signature delta")?)
                     }
                     Some("input_json_delta") => {
-                        block
-                            .json
-                            .get_or_insert_default()
-                            .push_str(delta["partial_json"].as_str().context("missing input JSON delta")?);
+                        let json = delta["partial_json"].as_str().context("missing input JSON delta")?;
+                        block.json.get_or_insert_default().push_str(json);
+                        // A hosted tool's input streams the same way, but is no call to run.
+                        if block.value["type"] == "tool_use"
+                            && let (Some(call_id), Some(name)) =
+                                (block.value["id"].as_str(), block.value["name"].as_str())
+                        {
+                            let name = if self.oauth { super::fingerprint::decode_tool(name) } else { name };
+                            progress(Progress::ToolArguments { call_id, name, delta: json });
+                        }
                         return Ok(None);
                     }
                     _ => return Ok(None),

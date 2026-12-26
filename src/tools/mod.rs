@@ -46,6 +46,8 @@ pub trait Tool: Send + Sync {
 pub struct ToolContext {
     /// The calling agent's id.
     pub agent: String,
+    /// The call being run, as its [`Item::ToolCall`](crate::agent::Item::ToolCall) names it.
+    pub call_id: String,
     pub machine: Arc<dyn Machine>,
     pub mailbox: Arc<dyn Mailbox>,
     /// Cancelled when the agent is interrupted; long-running tools should stop.

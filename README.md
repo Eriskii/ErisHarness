@@ -86,10 +86,9 @@ conversation is read from the prompt cache. From then on the model sees the summ
 follows it; the transcript keeps everything. A reply without a summary leaves the context
 whole.
 
-**Observers** `subscribe` to live events: state changes, finished items, streamed text, each
-model call's token usage, calls held by rate limits, mail as it is sent, and provider
-diagnostics. Streamed text
-is never stored.
+**Observers** `subscribe` to live events: state changes, finished items, streamed text and tool
+arguments, each model call's token usage, calls held by rate limits, mail as it is sent, and
+provider diagnostics. Streamed pieces are never stored.
 
 ## Machines
 
@@ -122,6 +121,8 @@ the model's next items. The runtime knows no wire format. Three providers are bu
   each success adds back a fraction of a slot.
 - Retries of rate limits, server errors and dropped connections, honoring `retry-after-ms`
   and `retry-after`, up to `max_retries`.
+- Tool arguments as the model writes them, each piece with its call's id and tool, for hosts that
+  show a call's work before it runs.
 - Diagnostics, as `ProviderEvent`s: each response's status with only its rate-limit, retry and
   request-id headers, and each retry.
 - The same text for mail from other agents (`[Message from agent <id>]`) and for summaries.

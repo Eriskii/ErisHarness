@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::model::{Model, Reply, calls, says};
+use common::model::{Model, Reply, calls, completed, says};
 use common::{block_on, direct, harness, items, settle};
 use erisharness::agent::{AgentSpec, AgentState, Item, Observation, Usage};
 use erisharness::provider::{Authorization, Credentials, ProviderEvent};
@@ -178,6 +178,65 @@ fn each_model_call_reports_its_usage() {
     assert_eq!(
         h.agent(&agent).unwrap().usage,
         Usage { input: 20, cached_input: 8, cache_write: 0, output: 10, reasoning: 2 }
+    );
+}
+
+#[test]
+fn tool_arguments_stream_to_observers_before_the_call_runs() {
+    let temp = tempfile::tempdir().unwrap();
+    let call = |index: u64, id: &str, arguments: &str| {
+        let item = json!({"type": "function_call", "id": format!("fc_{id}"), "call_id": id, "name": "bash", "arguments": arguments});
+        json!({"type": "response.output_item.done", "output_index": index, "item": item})
+    };
+    let added = |index: u64, id: &str| {
+        let item =
+            json!({"type": "function_call", "id": format!("fc_{id}"), "call_id": id, "name": "bash", "arguments": ""});
+        json!({"type": "response.output_item.added", "output_index": index, "item": item})
+    };
+    let delta = |index: u64, text: &str| json!({"type": "response.function_call_arguments.delta", "output_index": index, "delta": text});
+    let model = Model::start(vec![
+        Reply::Events(vec![
+            added(1, "c1"),
+            delta(1, "{\"command\":"),
+            delta(1, "\"true\"}"),
+            call(1, "c1", "{\"command\":\"true\"}"),
+            added(2, "c2"),
+            delta(2, "{\"command\":\"true\"}"),
+            call(2, "c2", "{\"command\":\"true\"}"),
+            completed(),
+        ]),
+        says("done"),
+    ]);
+    let h = harness(&temp.path().join("state"), &model);
+    let mut observations = h.subscribe();
+    let agent = h.create_agent(spec(temp.path())).unwrap();
+    h.send(&agent, "user", "go").unwrap();
+    settle(&h, &agent, AgentState::Idle);
+    let mut seen = Vec::new();
+    while let Ok(observation) = observations.try_recv() {
+        match observation {
+            Observation::ToolArgumentsDelta { call_id, name, delta, .. } => {
+                seen.push(format!("{call_id} {name} {delta}"))
+            }
+            Observation::Item { entry, .. } => match entry.item {
+                Item::ToolCall { call_id, .. } => seen.push(format!("call {call_id}")),
+                Item::ToolResult { call_id, .. } => seen.push(format!("result {call_id}")),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    assert_eq!(
+        seen,
+        [
+            "c1 bash {\"command\":",
+            "c1 bash \"true\"}",
+            "c2 bash {\"command\":\"true\"}",
+            "call c1",
+            "call c2",
+            "result c1",
+            "result c2"
+        ]
     );
 }
 

@@ -118,12 +118,15 @@ async fn streams_reasoning_text_and_tool_calls_and_reports_usage() {
     let tools =
         [ToolSpec { name: "read".into(), description: "Read a file".into(), parameters: json!({"type": "object"}) }];
     let streamed = Mutex::new(String::new());
+    let arguments = Mutex::new(Vec::new());
     let completion = server
         .provider(None)
-        .complete(request(&[input("hi")], &tools), &|progress| {
-            if let Progress::Text(text) = progress {
-                streamed.lock().unwrap().push_str(text);
+        .complete(request(&[input("hi")], &tools), &|progress| match progress {
+            Progress::Text(text) => streamed.lock().unwrap().push_str(text),
+            Progress::ToolArguments { call_id, name, delta } => {
+                arguments.lock().unwrap().push([call_id.to_owned(), name.to_owned(), delta.to_owned()])
             }
+            _ => {}
         })
         .await
         .unwrap();
@@ -137,6 +140,7 @@ async fn streams_reasoning_text_and_tool_calls_and_reports_usage() {
     );
     assert_eq!(completion.usage, Usage { input: 100, cached_input: 60, cache_write: 0, output: 20, reasoning: 5 });
     assert_eq!(*streamed.lock().unwrap(), "Let me look.");
+    assert_eq!(*arguments.lock().unwrap(), [["c1", "read", "{\"pa"], ["c1", "read", "th\":\"a\"}"]]);
     let body = &server.requests()[0];
     assert_eq!(body["model"], "kimi-k3");
     assert_eq!(body["stream"], true);
